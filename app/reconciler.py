@@ -51,10 +51,26 @@ def _book_tokens(bo: dict[str, Any]) -> set[str]:
     return _tokens(f"{bo.get('particulars', '')} {bo.get('vch_no', '')} {detail_str}")
 
 
+def _clean_ref(ref: str) -> str:
+    s = (ref or "").strip().replace("'", "").replace('"', "").replace(" ", "")
+    if not s or set(s) == {"0"}:
+        return ""
+    s = s.lstrip("0")
+    return (s or "0").lower()
+
+
+def _is_upi_settlement(desc: str) -> bool:
+    d = (desc or "").lower()
+    return any(
+        k in d
+        for k in ("upi settlement", "upi sett", "upi_settlement", "upisettlement")
+    )
+
+
 def _similarity_score(bk_toks: set[str], bo_toks: set[str], bk_ref: str, bo_vno: str) -> int:
     score = len(bk_toks & bo_toks) * 10
-    ref = (bk_ref or "").strip().lower()
-    vno = (bo_vno or "").strip().lower()
+    ref = _clean_ref(bk_ref)
+    vno = _clean_ref(bo_vno)
     if ref and vno and len(ref) >= 4 and (ref in vno or vno in ref):
         score += 50
     return score
@@ -187,6 +203,39 @@ class ReconciliationState:
         bk_dt_cache = {b["id"]: _parse_dt(b["date"]) for b in self.banks}
         bo_dt_cache = {b["id"]: _parse_dt(b["date"]) for b in self.books}
 
+        # PASS 0: Combined Ref No + Amount (any date, same side, leading zeros stripped)
+        vch_groups: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for bo in self.books:
+            if bo["id"] in self.book_to_match:
+                continue
+            vclean = _clean_ref(bo.get("vch_no", ""))
+            if vclean:
+                vch_groups[(bo["dc"], vclean)].append(bo)
+
+        for bk in self.banks:
+            if bk["id"] in self.bank_to_match or _is_upi_settlement(bk["description"]):
+                continue
+            rclean = _clean_ref(bk.get("ref_no", ""))
+            if not rclean:
+                continue
+            group = [
+                bo for bo in vch_groups.get((bk["dc"], rclean), [])
+                if bo["id"] not in self.book_to_match
+            ]
+            if not group:
+                continue
+            if sum(_paise(bo["amount"]) for bo in group) == _paise(bk["amount"]):
+                d1 = bk_dt_cache[bk["id"]]
+                max_diff = max(abs((d1 - bo_dt_cache[bo["id"]]).days) for bo in group)
+                label = "Ref+Amt 1:1" if len(group) == 1 else f"Ref+Amt {len(group)}:1"
+                self._register_match(
+                    [bk["id"]],
+                    [bo["id"] for bo in group],
+                    label,
+                    "High",
+                    max_diff,
+                )
+
         # Index unmatched books by (dc, date, paise)
         bo_by_exact: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
         for bo in self.books:
@@ -218,7 +267,7 @@ class ReconciliationState:
                     bo_by_amt[(bo["dc"], _paise(bo["amount"]))].append(bo)
 
             for bk in self.banks:
-                if bk["id"] in self.bank_to_match:
+                if bk["id"] in self.bank_to_match or _is_upi_settlement(bk["description"]):
                     continue
                 cands = [
                     bo
@@ -247,6 +296,10 @@ class ReconciliationState:
                         best_diff,
                     )
 
+        # PASS 2B: UPI Settlement progressive matching (-1, then -1+-2, then -1..-3, then all incl. 0)
+        if enable_group_matching:
+            self._run_upi_settlement_matching(bk_dt_cache, bo_dt_cache)
+
         # PASS 3 & 4: Group matching (Many-Book -> 1-Bank, and 1-Book -> Many-Bank)
         if enable_group_matching:
             self._run_group_matching(
@@ -254,6 +307,61 @@ class ReconciliationState:
             )
 
         return self.get_summary_counts()
+
+    def _run_upi_settlement_matching(
+        self,
+        bk_dt_cache: dict[str, datetime],
+        bo_dt_cache: dict[str, datetime],
+    ) -> None:
+        from datetime import timedelta
+
+        bo_by_side_date: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+        for bo in self.books:
+            if bo["id"] not in self.book_to_match:
+                bo_by_side_date[(bo["dc"], bo["date"])].append(bo)
+
+        for bk in self.banks:
+            if bk["id"] in self.bank_to_match or not _is_upi_settlement(bk["description"]):
+                continue
+            target = _paise(bk["amount"])
+            d_bk = bk_dt_cache[bk["id"]]
+
+            def get_pool(offsets: tuple[int, ...]) -> list[dict[str, Any]]:
+                res = []
+                for off in offsets:
+                    ds = (d_bk + timedelta(days=off)).strftime("%Y-%m-%d")
+                    for bo in bo_by_side_date.get((bk["dc"], ds), []):
+                        if bo["id"] not in self.book_to_match and _paise(bo["amount"]) <= target:
+                            res.append(bo)
+                return res
+
+            found: list[dict[str, Any]] | None = None
+            for offsets in ((-1,), (-1, -2), (-1, -2, -3), (-1, -2, -3, 0)):
+                pool = get_pool(offsets)
+                if not pool:
+                    continue
+                if sum(_paise(bo["amount"]) for bo in pool) == target:
+                    found = pool
+                    break
+                single = next((bo for bo in pool if _paise(bo["amount"]) == target), None)
+                if single is not None:
+                    found = [single]
+                    break
+                sub_pool = [bo for bo in pool if _paise(bo["amount"]) < target]
+                if 2 <= len(sub_pool) <= 20:
+                    found = self._find_exact_subset(sub_pool, target, max_k=6)
+                    if found:
+                        break
+
+            if found:
+                max_diff = max(abs((d_bk - bo_dt_cache[bo["id"]]).days) for bo in found)
+                self._register_match(
+                    [bk["id"]],
+                    [bo["id"] for bo in found],
+                    f"UPI Settlement ({len(found)}:1)",
+                    "High",
+                    max_diff,
+                )
 
     def _run_group_matching(
         self,

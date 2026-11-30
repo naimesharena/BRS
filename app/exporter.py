@@ -199,6 +199,163 @@ def export_reconciliation_xlsx(
         for col in range(1, ws.max_column + 1):
             ws.column_dimensions[get_column_letter(col)].width = 20
 
+    # 5. Classic VBA-style Side-by-Side "Reconciliation" Sheet
+    ws_rec = wb.create_sheet("Reconciliation", 1)
+    ws_rec.merge_cells("A1:O1")
+    ws_rec["A1"] = "BANK RECONCILIATION STATEMENT"
+    ws_rec["A1"].font = Font(name="Calibri", size=14, bold=True, color="FFFFFF")
+    ws_rec["A1"].fill = PatternFill("solid", fgColor="003366")
+    ws_rec["A1"].alignment = Alignment(horizontal="center", vertical="center")
+    ws_rec.row_dimensions[1].height = 28
+
+    ws_rec.merge_cells("A2:F2")
+    ws_rec["A2"] = "AS PER BANK STATEMENT"
+    ws_rec["A2"].font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    ws_rec["A2"].fill = PatternFill("solid", fgColor="0066CC")
+    ws_rec["A2"].alignment = Alignment(horizontal="center")
+
+    ws_rec.merge_cells("H2:M2")
+    ws_rec["H2"] = "AS PER BOOKS"
+    ws_rec["H2"].font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    ws_rec["H2"].fill = PatternFill("solid", fgColor="00994C")
+    ws_rec["H2"].alignment = Alignment(horizontal="center")
+
+    ws_rec.merge_cells("N2:N3")
+    ws_rec["N2"] = "STATUS"
+    ws_rec["N2"].font = bold_font
+    ws_rec["N2"].fill = PatternFill("solid", fgColor="FFC000")
+    ws_rec["N2"].alignment = Alignment(horizontal="center", vertical="center")
+
+    ws_rec.merge_cells("O2:O3")
+    ws_rec["O2"] = "DIFF"
+    ws_rec["O2"].font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    ws_rec["O2"].fill = PatternFill("solid", fgColor="FF5050")
+    ws_rec["O2"].alignment = Alignment(horizontal="center", vertical="center")
+
+    rec_headers_bank = ["S.No.", "Date", "Description", "Debit", "Credit", "Reference No."]
+    rec_headers_book = ["Date", "Branch", "Particulars", "Debit", "Credit", "Vch No."]
+    for ci, h in enumerate(rec_headers_bank, 1):
+        c = ws_rec.cell(3, ci, h)
+        c.font = bold_font
+        c.fill = PatternFill("solid", fgColor="9BC2E6")
+        c.alignment = Alignment(horizontal="center")
+    for ci, h in enumerate(rec_headers_book, 8):
+        c = ws_rec.cell(3, ci, h)
+        c.font = bold_font
+        c.fill = PatternFill("solid", fgColor="92D050")
+        c.alignment = Alignment(horizontal="center")
+
+    div_fill = PatternFill("solid", fgColor="404040")
+    ws_rec["G2"].fill = div_fill
+    ws_rec["G3"].fill = div_fill
+
+    # Build chronological combined output rows
+    rec_rows: list[tuple[str, dict[str, Any]]] = []
+    for m in state.matches:
+        bks = [state.bank_by_id[i] for i in m["bank_ids"]]
+        bos = [state.book_by_id[i] for i in m["book_ids"]]
+        if not any(bo["branch"] in active_branches for bo in bos):
+            continue
+        if not (any(in_month(b["date"]) for b in bks) or any(in_month(bo["date"]) for bo in bos)):
+            continue
+        sort_d = bks[0]["date"]
+        is_upi = "UPI Settlement" in m["match_type"]
+        # Pair up rows cleanly (split rows first if N:1 or 1:N)
+        max_len = max(len(bks), len(bos))
+        for idx_pair in range(max_len):
+            bk_item = bks[idx_pair] if idx_pair < len(bks) else None
+            bo_item = bos[idx_pair] if idx_pair < len(bos) else None
+            is_split = (bk_item is None or bo_item is None)
+            if is_upi:
+                st = "UPI (Part)" if is_split else "UPI Settlement"
+                code = "upi"
+            elif m["date_diff_days"] > 1:
+                st = f"{'Split' if is_split else 'Matched'} - {m['date_diff_days']} Days Diff"
+                code = "datediff"
+            else:
+                st = "Split Entry" if is_split else m["match_type"]
+                code = "matched"
+            rec_rows.append((sort_d, {"bk": bk_item, "bo": bo_item, "status": st, "code": code, "trail": False}))
+            if bo_item and bo_item.get("details"):
+                for det in bo_item["details"]:
+                    rec_rows.append((sort_d, {"bk": None, "bo": {"date": "", "branch": bo_item["branch"], "particulars": det["particulars"], "debit": det["debit"], "credit": det["credit"], "vch_no": ""}, "status": "Trail", "code": "trail", "trail": True}))
+
+    for b in state.banks:
+        if b["id"] in state.bank_to_match or not in_month(b["date"]):
+            continue
+        rec_rows.append((b["date"], {"bk": b, "bo": None, "status": "Only in Bank", "code": "bank_only", "trail": False}))
+
+    for bo in state.books:
+        if bo["id"] in state.book_to_match or bo["branch"] not in active_branches or not in_month(bo["date"]):
+            continue
+        st = "As Per Details" if "as per details" in bo["particulars"].lower() else "Only in Books"
+        rec_rows.append((bo["date"], {"bk": None, "bo": bo, "status": st, "code": "book_only", "trail": False}))
+        if bo.get("details"):
+            for det in bo["details"]:
+                rec_rows.append((bo["date"], {"bk": None, "bo": {"date": "", "branch": bo["branch"], "particulars": det["particulars"], "debit": det["debit"], "credit": det["credit"], "vch_no": ""}, "status": "Trail", "code": "trail", "trail": True}))
+
+    rec_rows.sort(key=lambda x: x[0])
+
+    fills = {
+        "matched": (PatternFill("solid", fgColor="E2EFDA"), PatternFill("solid", fgColor="E2EFDA"), PatternFill("solid", fgColor="C6EFCE")),
+        "upi": (PatternFill("solid", fgColor="DAEEF3"), PatternFill("solid", fgColor="DAEEF3"), PatternFill("solid", fgColor="9BC2E6")),
+        "datediff": (PatternFill("solid", fgColor="FFEBCD"), PatternFill("solid", fgColor="FFEBCD"), PatternFill("solid", fgColor="FFC000")),
+        "bank_only": (PatternFill("solid", fgColor="FFDCDC"), PatternFill("solid", fgColor="F2F2F2"), PatternFill("solid", fgColor="FFC7CE")),
+        "book_only": (PatternFill("solid", fgColor="F2F2F2"), PatternFill("solid", fgColor="FFF9DB"), PatternFill("solid", fgColor="FFEB9C")),
+        "trail": (PatternFill("solid", fgColor="F2F2F2"), PatternFill("solid", fgColor="E6E6FA"), PatternFill("solid", fgColor="C8C8E6")),
+    }
+
+    r_out = 4
+    s_no = 1
+    for _, item in rec_rows:
+        bk = item["bk"]
+        bo = item["bo"]
+        code = item["code"]
+        bk_fill, bo_fill, st_fill = fills[code]
+
+        if not item["trail"] and (bk is not None or code == "book_only"):
+            ws_rec.cell(r_out, 1, s_no)
+            s_no += 1
+        if bk:
+            ws_rec.cell(r_out, 2, bk["date"])
+            ws_rec.cell(r_out, 3, bk["description"])
+            if bk["dc"] == "D":
+                ws_rec.cell(r_out, 4, bk["amount"]).number_format = money_fmt
+            else:
+                ws_rec.cell(r_out, 5, bk["amount"]).number_format = money_fmt
+            ws_rec.cell(r_out, 6, bk["ref_no"])
+        if bo:
+            ws_rec.cell(r_out, 8, bo["date"])
+            ws_rec.cell(r_out, 9, bo["branch"])
+            ws_rec.cell(r_out, 10, bo["particulars"])
+            if bo["debit"] > 0:
+                ws_rec.cell(r_out, 11, bo["debit"]).number_format = money_fmt
+            if bo["credit"] > 0:
+                ws_rec.cell(r_out, 12, bo["credit"]).number_format = money_fmt
+            ws_rec.cell(r_out, 13, bo["vch_no"])
+        ws_rec.cell(r_out, 14, item["status"])
+        if bk and bo and not item["trail"]:
+            bk_net = bk["amount"] if bk["dc"] == "C" else -bk["amount"]
+            bo_net = bo["debit"] - bo["credit"]
+            if abs(bk_net - bo_net) > 0.01:
+                ws_rec.cell(r_out, 15, round(bk_net - bo_net, 2)).number_format = money_fmt
+
+        for c in range(1, 7):
+            ws_rec.cell(r_out, c).fill = bk_fill
+            ws_rec.cell(r_out, c).font = reg_font
+        ws_rec.cell(r_out, 7).fill = div_fill
+        for c in range(8, 14):
+            ws_rec.cell(r_out, c).fill = bo_fill
+            ws_rec.cell(r_out, c).font = reg_font
+        ws_rec.cell(r_out, 14).fill = st_fill
+        ws_rec.cell(r_out, 14).font = reg_font
+        r_out += 1
+
+    rec_widths = {1: 7, 2: 12, 3: 46, 4: 14, 5: 14, 6: 20, 7: 2, 8: 12, 9: 11, 10: 40, 11: 14, 12: 14, 13: 20, 14: 26, 15: 12}
+    for ci, w in rec_widths.items():
+        ws_rec.column_dimensions[get_column_letter(ci)].width = w
+    ws_rec.freeze_panes = "A4"
+
     buf = io.BytesIO()
     wb.save(buf)
     return buf.getvalue()

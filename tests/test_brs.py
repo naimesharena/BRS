@@ -78,6 +78,7 @@ def test_api_endpoints_and_manual_match_cycle():
         wb = openpyxl.load_workbook(io.BytesIO(r_exp.content))
         assert set(wb.sheetnames) == {
             "BRS Summary",
+            "Reconciliation",
             "Matched Side-by-Side",
             "Unmatched As Per Bank",
             "Unmatched As Per Book",
