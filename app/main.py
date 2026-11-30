@@ -2,12 +2,17 @@ from __future__ import annotations
 
 import glob
 import os
+import sys
 from contextlib import asynccontextmanager
 from typing import Any
 
+WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if WORKSPACE_ROOT not in sys.path:
+    sys.path.insert(0, WORKSPACE_ROOT)
+
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -15,7 +20,6 @@ from app.exporter import export_reconciliation_xlsx
 from app.parsers import parse_bank_statement, parse_book_ledger
 from app.reconciler import ReconciliationState
 
-WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FRONTEND_DIST = os.path.join(WORKSPACE_ROOT, "frontend", "dist")
 
 STATE = ReconciliationState()
@@ -369,3 +373,22 @@ if os.path.isdir(FRONTEND_DIST):
         if full_path and os.path.isfile(candidate):
             return FileResponse(candidate)
         return FileResponse(os.path.join(FRONTEND_DIST, "index.html"))
+else:
+    @app.api_route("/", methods=["GET", "HEAD"])
+    def missing_frontend():
+        return HTMLResponse(
+            "<h2>BRS Studio backend is running, but the frontend build was not found.</h2>"
+            "<p>Run these commands once in the <code>frontend</code> folder:</p>"
+            "<pre>cd frontend\nnpm install\nnpm run build</pre>"
+            "<p>Then refresh this page.</p>",
+            status_code=200,
+        )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.environ.get("BRS_HOST", "127.0.0.1")
+    port = int(os.environ.get("BRS_PORT", "8000"))
+    print(f"Starting BRS Studio on http://{host}:{port}")
+    uvicorn.run(app, host=host, port=port)
