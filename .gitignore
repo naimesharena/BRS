@@ -3,6 +3,5 @@ node_modules/
 __pycache__/
 *.pyc
 .pytest_cache/
-frontend/dist/
 *.tsbuildinfo
 .DS_Store
