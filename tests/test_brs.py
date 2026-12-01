@@ -22,6 +22,15 @@ def test_workspace_load_and_exact_brs_identity():
     assert brs["bridge"]["residual_diff"] == 0.0
     assert brs["bridge"]["reconciled_book_balance"] == brs["bridge"]["actual_book_balance"]
 
+    # Verify 2026-05-13 Daimler Netted Journal group (33790.16 + 82402.79 - 27408.31 = 88784.64) is auto-matched
+    daimler_may13 = [
+        m for m in STATE.matches
+        if any(STATE.bank_by_id[bid]["date"] == "2026-05-13" and abs(STATE.bank_by_id[bid]["amount"] - 88784.64) < 0.01 for bid in m["bank_ids"])
+    ]
+    assert len(daimler_may13) == 1
+    assert daimler_may13[0]["variance"] == 0.0
+    assert len(daimler_may13[0]["book_ids"]) == 3
+
 
 def test_monthly_brs_identity():
     if not STATE.banks:

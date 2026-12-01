@@ -737,6 +737,9 @@ Sub PerformReconciliation()
     ' Pass 5: FINAL CLEANUP - Prefers closer date combinations (SAME DC SIDE ONLY!)
     Call FinalCleanupMatching
     
+    ' Pass 5B: NETTED JOURNAL / PARTY OFFSET MATCHING (e.g. Receipt Dr - Journal Cr = Bank Credit)
+    Call MatchNettedJournalSettlements
+    
     ' Pass 6: Add unmatched bank entries
     Call AddUnmatchedBankEntries
     
@@ -1803,3 +1806,102 @@ Function IsUPISettlementEntry(desc As String) As Boolean
     IsUPISettlementEntry = (InStr(descLower, "upi settlement") > 0 Or InStr(descLower, "upi sett") > 0 Or _
                            InStr(descLower, "upi_settlement") > 0 Or InStr(descLower, "upisettlement") > 0)
 End Function
+
+'====================================================
+' PASS 5B: NETTED JOURNAL / PARTY OFFSET MATCHING
+' Matches Book (Receipts Dr - Journal/Deductions Cr) == Bank Signed
+'====================================================
+Sub MatchNettedJournalSettlements()
+    Dim b As Long, k As Long, dayTol As Long
+    For dayTol = 0 To 2
+        For b = 1 To bankCount
+            If Not bankTrans(b).IsMatched And Not bankTrans(b).IsUPISettlement Then
+                Dim bankSigned As Double
+                If bankTrans(b).DCType = "C" Then bankSigned = bankTrans(b).Amount Else bankSigned = -bankTrans(b).Amount
+                Dim bankDate As Date: bankDate = Int(bankTrans(b).TransDate)
+                
+                Dim candIndices As String: candIndices = ""
+                Dim candNet As Double: candNet = 0
+                Dim hasDr As Boolean: hasDr = False
+                Dim hasCr As Boolean: hasCr = False
+                
+                For k = 1 To bookCount
+                    If Not bookTrans(k).IsMatched And Not bookTrans(k).IsTrailEntry Then
+                        If Abs(Int(bookTrans(k).TransDate) - bankDate) <= dayTol Then
+                            If BookMatchesBankParty(bankTrans(b).Description, bookTrans(k).Particulars) Then
+                                candIndices = candIndices & k & ","
+                                candNet = candNet + (bookTrans(k).Debit - bookTrans(k).Credit)
+                                If bookTrans(k).Debit > 0 Then hasDr = True
+                                If bookTrans(k).Credit > 0 Then hasCr = True
+                            End If
+                        End If
+                    End If
+                Next k
+                
+                If hasDr And hasCr And candIndices <> "" Then
+                    Dim matchedIndices As String: matchedIndices = ""
+                    If Abs(candNet - bankSigned) < 0.01 Then
+                        matchedIndices = candIndices
+                    Else
+                        Dim idxArr() As Long, cnt As Long, i As Long
+                        cnt = ParseIndexList(candIndices, idxArr)
+                        If cnt >= 2 And cnt <= 15 Then
+                            Dim amtArr() As Double
+                            ReDim amtArr(1 To cnt)
+                            For i = 1 To cnt: amtArr(i) = bookTrans(idxArr(i)).Debit - bookTrans(idxArr(i)).Credit: Next i
+                            matchedIndices = SearchSubsetK(idxArr, amtArr, cnt, bankSigned)
+                        End If
+                    End If
+                    
+                    If matchedIndices <> "" Then
+                        bankTrans(b).IsMatched = True: bankTrans(b).MatchType = "Netted"
+                        Dim validIndices() As Long, validCount As Long
+                        validCount = ParseIndexList(matchedIndices, validIndices)
+                        Dim idx As Long, partCounter As Double: partCounter = 0
+                        For idx = 1 To validCount
+                            bookTrans(validIndices(idx)).IsMatched = True
+                            bookTrans(validIndices(idx)).MatchType = "Netted"
+                        Next idx
+                        For idx = 1 To validCount - 1
+                            k = validIndices(idx)
+                            partCounter = partCounter + 1
+                            Call AddFinalSplitOutput(b, k, dayTol)
+                        Next idx
+                        k = validIndices(validCount)
+                        Call AddFinalMatchedOutput(b, k, dayTol)
+                    End If
+                End If
+            End If
+        Next b
+    Next dayTol
+End Sub
+
+Function BookMatchesBankParty(ByVal bankDesc As String, ByVal bookPart As String) As Boolean
+    Dim d As String: d = Replace(LCase(bankDesc), ".", "")
+    Dim p As String: p = Replace(LCase(bookPart), ".", "")
+    
+    ' Daimler / D.I.C.V. alias
+    If InStr(d, "daimler") > 0 And (InStr(p, "dicv") > 0 Or InStr(p, "daimler") > 0) Then
+        BookMatchesBankParty = True: Exit Function
+    End If
+    
+    ' General 5+ char keyword overlap (skipping generic words)
+    Dim cleanD As String, i As Long, ch As String
+    For i = 1 To Len(d)
+        ch = Mid(d, i, 1)
+        If (ch >= "a" And ch <= "z") Or (ch >= "0" And ch <= "9") Then cleanD = cleanD & ch Else cleanD = cleanD & " "
+    Next i
+    Dim words() As String: words = Split(cleanD, " ")
+    For i = 0 To UBound(words)
+        Dim w As String: w = Trim(words(i))
+        If Len(w) >= 5 Then
+            If w <> "private" And w <> "limited" And w <> "trucking" And w <> "drive" And w <> "phonepe" And w <> "payment" And w <> "mumbai" And w <> "netbank" Then
+                If InStr(p, w) > 0 Then
+                    BookMatchesBankParty = True: Exit Function
+                End If
+            End If
+        End If
+    Next i
+    BookMatchesBankParty = False
+End Function
+

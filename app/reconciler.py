@@ -27,7 +27,8 @@ def _paise(amount: float) -> int:
 def _tokens(text: str) -> set[str]:
     if not text:
         return set()
-    raw = set(re.findall(r"[a-z0-9]{3,}", text.lower()))
+    cleaned = re.sub(r"\.", "", text.lower())
+    raw = set(re.findall(r"[a-z0-9]{3,}", cleaned))
     expanded = set(raw)
     for tok in raw:
         if tok in _ALIASES:
@@ -142,9 +143,13 @@ class ReconciliationState:
         created_by: str = "auto",
     ) -> dict[str, Any]:
         mid = f"M-{len(self.matches) + 1:05d}-{uuid.uuid4().hex[:4]}"
-        bk_total = round(sum(self.bank_by_id[i]["amount"] for i in bank_ids), 2)
-        bo_total = round(sum(self.book_by_id[i]["amount"] for i in book_ids), 2)
-        variance = round(bk_total - bo_total, 2)
+        bks = [self.bank_by_id[i] for i in bank_ids]
+        bos = [self.book_by_id[i] for i in book_ids]
+        bk_net = round(sum(b["amount"] if b["dc"] == "C" else -b["amount"] for b in bks), 2)
+        bo_net = round(sum(bo["debit"] - bo["credit"] for bo in bos), 2)
+        bk_total = round(abs(bk_net), 2) if len({b["dc"] for b in bks}) > 1 else round(sum(b["amount"] for b in bks), 2)
+        bo_total = round(abs(bo_net), 2) if len({bo["dc"] for bo in bos}) > 1 else round(sum(bo["amount"] for bo in bos), 2)
+        variance = round(bk_net - bo_net, 2)
         rec = {
             "id": mid,
             "match_type": match_type,
@@ -303,6 +308,10 @@ class ReconciliationState:
         # PASS 3 & 4: Group matching (Many-Book -> 1-Bank, and 1-Book -> Many-Bank)
         if enable_group_matching:
             self._run_group_matching(
+                bk_tok_cache, bo_tok_cache, bk_dt_cache, bo_dt_cache, group_date_window_days
+            )
+            # PASS 5: Netted Party + Journal Offset matching (e.g. Receipts Dr - Journal Cr = Bank Credit)
+            self._run_netted_journal_matching(
                 bk_tok_cache, bo_tok_cache, bk_dt_cache, bo_dt_cache, group_date_window_days
             )
 
@@ -489,6 +498,61 @@ class ReconciliationState:
                     return [items[i] for i in idxs]
         return None
 
+    def _run_netted_journal_matching(
+        self,
+        bk_tok_cache: dict[str, set[str]],
+        bo_tok_cache: dict[str, set[str]],
+        bk_dt_cache: dict[str, datetime],
+        bo_dt_cache: dict[str, datetime],
+        window_days: int,
+    ) -> None:
+        """Match netted settlements where Book Receipts - Book Journal/Deductions == Bank Credit (or vice versa)."""
+        for day_limit in (0, window_days):
+            for bk in self.banks:
+                if bk["id"] in self.bank_to_match:
+                    continue
+                target_signed = _paise(bk["amount"]) if bk["dc"] == "C" else -_paise(bk["amount"])
+                d1 = bk_dt_cache[bk["id"]]
+                bt = bk_tok_cache[bk["id"]]
+
+                cands: list[dict[str, Any]] = []
+                for bo in self.books:
+                    if bo["id"] in self.book_to_match:
+                        continue
+                    if abs((d1 - bo_dt_cache[bo["id"]]).days) <= day_limit and (bt & bo_tok_cache[bo["id"]]):
+                        cands.append(bo)
+
+                if len(cands) < 2:
+                    continue
+                # Only apply when there are mixed sides (e.g. Receipts + Journal deductions)
+                if len({bo["dc"] for bo in cands}) < 2:
+                    continue
+
+                def signed_paise(arr: list[dict[str, Any]] | tuple[dict[str, Any], ...]) -> int:
+                    return sum(_paise(x["debit"]) - _paise(x["credit"]) for x in arr)
+
+                found: list[dict[str, Any]] | None = None
+                if signed_paise(cands) == target_signed:
+                    found = cands
+                elif len(cands) <= 15:
+                    for k in range(2, min(8, len(cands) + 1)):
+                        for comb in combinations(cands, k):
+                            if len({bo["dc"] for bo in comb}) >= 2 and signed_paise(comb) == target_signed:
+                                found = list(comb)
+                                break
+                        if found:
+                            break
+
+                if found:
+                    max_diff = max(abs((d1 - bo_dt_cache[bo["id"]]).days) for bo in found)
+                    self._register_match(
+                        [bk["id"]],
+                        [bo["id"] for bo in found],
+                        f"Group {len(found)}:1 (Netted w/ Journal)",
+                        "High",
+                        max_diff,
+                    )
+
     def manual_match(
         self,
         bank_ids: list[str],
@@ -512,27 +576,23 @@ class ReconciliationState:
         bks = [self.bank_by_id[i] for i in bank_ids]
         bos = [self.book_by_id[i] for i in book_ids]
 
-        # Enforce same side (C vs D) unless allow_variance
-        bk_sides = {b["dc"] for b in bks}
-        bo_sides = {b["dc"] for b in bos}
-        if bk_sides != bo_sides:
-            raise ValueError("Selected Bank and Book sides must match (Receipts with Receipts, Payments with Payments).")
-
-        bk_sum = round(sum(b["amount"] for b in bks), 2)
-        bo_sum = round(sum(b["amount"] for b in bos), 2)
-        diff = round(bk_sum - bo_sum, 2)
+        # Compare signed net amounts: Bank (+C / -D) vs Book (+Debit / -Credit)
+        bk_net = round(sum(b["amount"] if b["dc"] == "C" else -b["amount"] for b in bks), 2)
+        bo_net = round(sum(bo["debit"] - bo["credit"] for bo in bos), 2)
+        diff = round(bk_net - bo_net, 2)
         if abs(diff) > 0.01 and not allow_variance:
             raise ValueError(
-                f"Totals do not balance: Bank ₹{bk_sum:,.2f} vs Book ₹{bo_sum:,.2f} (Diff ₹{diff:,.2f}). Enable tolerance/adjustment to force match."
+                f"Signed net totals do not balance: Bank ₹{bk_net:,.2f} vs Book ₹{bo_net:,.2f} (Diff ₹{diff:,.2f}). Enable 'Allow diff' to force match."
             )
 
         dates_bk = [_parse_dt(b["date"]) for b in bks]
         dates_bo = [_parse_dt(b["date"]) for b in bos]
         max_diff = max(abs((d1 - d2).days) for d1 in dates_bk for d2 in dates_bo)
+        has_mixed_book = len({bo["dc"] for bo in bos}) > 1
         label = (
             "Manual 1:1"
             if len(bks) == 1 and len(bos) == 1
-            else f"Manual {len(bos)}:{len(bks)}"
+            else f"Manual {len(bos)}:{len(bks)}" + (" (Netted)" if has_mixed_book else "")
         )
         return self._register_match(
             bank_ids, book_ids, label, "Verified", max_diff, note=note, created_by="manual"
@@ -556,34 +616,35 @@ class ReconciliationState:
     def find_candidates(
         self, selected_bank_ids: list[str], selected_book_ids: list[str], limit: int = 25
     ) -> dict[str, Any]:
-        """Suggest top matching opposite-side unmatched items for current selection."""
+        """Suggest top matching opposite-side unmatched items (including Journal/Contra offsets) for current selection."""
         bk_sel = [self.bank_by_id[i] for i in selected_bank_ids if i in self.bank_by_id]
         bo_sel = [self.book_by_id[i] for i in selected_book_ids if i in self.book_by_id]
 
-        bk_sum = round(sum(x["amount"] for x in bk_sel), 2)
-        bo_sum = round(sum(x["amount"] for x in bo_sel), 2)
+        bk_net = round(sum(x["amount"] if x["dc"] == "C" else -x["amount"] for x in bk_sel), 2)
+        bo_net = round(sum(x["debit"] - x["credit"] for x in bo_sel), 2)
 
         suggested_bank_ids: list[str] = []
         suggested_book_ids: list[str] = []
 
         if bk_sel and not bo_sel:
-            # Suggest book candidates summing to or near bk_sum
             side = bk_sel[0]["dc"] if len({x["dc"] for x in bk_sel}) == 1 else None
             ref_date = _parse_dt(bk_sel[0]["date"])
             ref_toks = set().union(*[_bank_tokens(x) for x in bk_sel])
+            bk_abs = abs(bk_net)
             scored = []
             for bo in self.books:
                 if bo["id"] in self.book_to_match:
                     continue
-                if side and bo["dc"] != side:
+                sim = len(ref_toks & _book_tokens(bo))
+                # Allow opposite-side Journal/Contra entries if party tokens match!
+                if side and bo["dc"] != side and not (sim > 0 and bo.get("vch_type", "").lower() in ("journal", "contra")):
                     continue
                 ddiff = abs((ref_date - _parse_dt(bo["date"])).days)
                 if ddiff > 20:
                     continue
-                sim = len(ref_toks & _book_tokens(bo))
-                amt_diff = abs(bo["amount"] - bk_sum)
-                exact_amt = 1 if amt_diff < 0.01 else 0
-                part_of_sum = 1 if (bo["amount"] < bk_sum and sim > 0) else 0
+                amt_diff = abs(bo["amount"] - bk_abs)
+                exact_amt = 1 if (amt_diff < 0.01 and (not side or bo["dc"] == side)) else 0
+                part_of_sum = 1 if (sim > 0 and (bo["amount"] < bk_abs or bo.get("vch_type", "").lower() == "journal")) else 0
                 rank = (exact_amt * 1000) + (part_of_sum * 300) + (sim * 80) - (ddiff * 8) - min(amt_diff / 1000.0, 50)
                 scored.append((rank, bo["id"]))
             scored.sort(reverse=True)
@@ -593,6 +654,7 @@ class ReconciliationState:
             side = bo_sel[0]["dc"] if len({x["dc"] for x in bo_sel}) == 1 else None
             ref_date = _parse_dt(bo_sel[0]["date"])
             ref_toks = set().union(*[_book_tokens(x) for x in bo_sel])
+            bo_abs = abs(bo_net)
             scored = []
             for bk in self.banks:
                 if bk["id"] in self.bank_to_match:
@@ -603,53 +665,57 @@ class ReconciliationState:
                 if ddiff > 20:
                     continue
                 sim = len(ref_toks & _bank_tokens(bk))
-                amt_diff = abs(bk["amount"] - bo_sum)
+                amt_diff = abs(bk["amount"] - bo_abs)
                 exact_amt = 1 if amt_diff < 0.01 else 0
-                part_of_sum = 1 if (bk["amount"] < bo_sum and sim > 0) else 0
+                part_of_sum = 1 if (bk["amount"] < bo_abs and sim > 0) else 0
                 rank = (exact_amt * 1000) + (part_of_sum * 300) + (sim * 80) - (ddiff * 8) - min(amt_diff / 1000.0, 50)
                 scored.append((rank, bk["id"]))
             scored.sort(reverse=True)
             suggested_bank_ids = [i for _, i in scored[:limit]]
 
         elif bk_sel and bo_sel:
-            # Find single item on whichever side is short that closes the exact gap!
-            diff = round(bk_sum - bo_sum, 2)
-            if diff > 0.01:
-                # Need more Book items totaling `diff`
-                side = bk_sel[0]["dc"]
+            # Signed gap: what Book signed amount (+Dr / -Cr) closes `bk_net - bo_net`?
+            signed_gap = round(bk_net - bo_net, 2)
+            if abs(signed_gap) > 0.01:
                 ref_date = _parse_dt(bk_sel[0]["date"])
-                ref_toks = set().union(*[_bank_tokens(x) for x in bk_sel])
-                scored = []
+                ref_toks = set().union(*[_bank_tokens(x) for x in bk_sel], *[_book_tokens(x) for x in bo_sel])
+                # Suggest Book items whose signed amount (debit - credit) matches signed_gap!
+                scored_bo = []
                 for bo in self.books:
-                    if bo["id"] in self.book_to_match or bo["id"] in selected_book_ids or bo["dc"] != side:
+                    if bo["id"] in self.book_to_match or bo["id"] in selected_book_ids:
                         continue
                     ddiff = abs((ref_date - _parse_dt(bo["date"])).days)
                     if ddiff > 20:
                         continue
-                    gap = abs(bo["amount"] - diff)
+                    bo_s = round(bo["debit"] - bo["credit"], 2)
+                    # Same sign as signed_gap
+                    if (signed_gap > 0 and bo_s <= 0) or (signed_gap < 0 and bo_s >= 0):
+                        continue
+                    gap = abs(bo_s - signed_gap)
                     sim = len(ref_toks & _book_tokens(bo))
                     rank = (1000 if gap < 0.01 else 0) + (sim * 80) - (ddiff * 8) - min(gap / 100.0, 50)
-                    scored.append((rank, bo["id"]))
-                scored.sort(reverse=True)
-                suggested_book_ids = [i for _, i in scored[:limit]]
-            elif diff < -0.01:
-                need = abs(diff)
-                side = bo_sel[0]["dc"]
-                ref_date = _parse_dt(bo_sel[0]["date"])
-                ref_toks = set().union(*[_book_tokens(x) for x in bo_sel])
-                scored = []
+                    scored_bo.append((rank, bo["id"]))
+                scored_bo.sort(reverse=True)
+                suggested_book_ids = [i for _, i in scored_bo[:limit]]
+
+                # Also suggest Bank items whose signed amount closes -signed_gap
+                need_bk = round(-signed_gap, 2)
+                scored_bk = []
                 for bk in self.banks:
-                    if bk["id"] in self.bank_to_match or bk["id"] in selected_bank_ids or bk["dc"] != side:
+                    if bk["id"] in self.bank_to_match or bk["id"] in selected_bank_ids:
                         continue
                     ddiff = abs((ref_date - _parse_dt(bk["date"])).days)
                     if ddiff > 20:
                         continue
-                    gap = abs(bk["amount"] - need)
+                    bk_s = bk["amount"] if bk["dc"] == "C" else -bk["amount"]
+                    if (need_bk > 0 and bk_s <= 0) or (need_bk < 0 and bk_s >= 0):
+                        continue
+                    gap = abs(bk_s - need_bk)
                     sim = len(ref_toks & _bank_tokens(bk))
                     rank = (1000 if gap < 0.01 else 0) + (sim * 80) - (ddiff * 8) - min(gap / 100.0, 50)
-                    scored.append((rank, bk["id"]))
-                scored.sort(reverse=True)
-                suggested_bank_ids = [i for _, i in scored[:limit]]
+                    scored_bk.append((rank, bk["id"]))
+                scored_bk.sort(reverse=True)
+                suggested_bank_ids = [i for _, i in scored_bk[:limit]]
 
         return {
             "suggested_bank_ids": suggested_bank_ids,

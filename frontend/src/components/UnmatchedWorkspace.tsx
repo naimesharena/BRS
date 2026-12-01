@@ -92,14 +92,14 @@ export const UnmatchedWorkspace: React.FC<Props> = ({
     () =>
       banks
         .filter((b) => bankSet.has(b.id))
-        .reduce((acc, b) => acc + b.amount, 0),
+        .reduce((acc, b) => acc + (b.dc === 'C' ? b.amount : -b.amount), 0),
     [banks, bankSet],
   )
   const selectedBookSum = useMemo(
     () =>
       books
         .filter((b) => bookSet.has(b.id))
-        .reduce((acc, b) => acc + b.amount, 0),
+        .reduce((acc, b) => acc + (b.debit - b.credit), 0),
     [books, bookSet],
   )
   const diff = Math.round((selectedBankSum - selectedBookSum) * 100) / 100
